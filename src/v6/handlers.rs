@@ -15,12 +15,12 @@ use crate::v6::{extensions::ShadowMessageExtV6, reservation::find_reservation};
 
 /// A DHCPv6 response message produced by the server.
 ///
-/// If a reservation was used to construct the message, it is included for logging
+/// Every reply is built from a reservation; it is carried along for logging
 /// and observability.
 pub struct ResponseMessage {
     pub message: Message,
-    pub reservation: Option<Arc<Reservation>>,
-    pub reservation_match: Option<ReservationMatch>,
+    pub reservation: Arc<Reservation>,
+    pub reservation_match: ReservationMatch,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -159,8 +159,8 @@ fn handle_solicit(
             opts.insert(DhcpOption::DomainNameServers(config.dns_v6.clone()));
             DhcpV6Response::Message(ResponseMessage {
                 message: reply,
-                reservation: Some(reservation),
-                reservation_match: Some(match_info),
+                reservation,
+                reservation_match: match_info,
             })
         }
         None => DhcpV6Response::NoResponse(NoResponse::NoReservation),
@@ -174,8 +174,8 @@ fn handle_renew(
     msg: &Message,
     relay_msg: &RelayMessage,
 ) -> DhcpV6Response {
-    // client is refreshing existing lease, check that the addresses/prefixes sent
-    // by the client are the ones we have reserved for them
+    // Client is extending its lease with the server that granted it. The reply
+    // always carries the reserved address/prefix, whatever the client sent.
 
     // message MUST include a ClientIdentifier option
     let client_id = match msg.client_id() {
@@ -193,117 +193,7 @@ fn handle_renew(
         None => return DhcpV6Response::NoResponse(NoResponse::NoServerId),
     }
 
-    let mut reply = Message::new_with_id(MessageType::Reply, msg.xid());
-    let reply_opts = reply.opts_mut();
-
-    let reserved_address = find_reservation(
-        reservations,
-        leases,
-        &config.option1837_extractors,
-        &config.mac_extractors,
-        relay_msg,
-        msg,
-        &client_id,
-    );
-
-    let (reservation, match_info) = match reserved_address {
-        Some((ref reservation, match_info)) => {
-            // check if our server reservation matches what the client sent
-            // TODO: should this scan for multiple IANA options?
-            if let Some(iana) = msg.ia_na() {
-                let mut ia_na_opts = DhcpOptions::new();
-                ia_na_opts.insert(DhcpOption::IAAddr(IAAddr {
-                    addr: reservation.ipv6_na,
-                    preferred_life: config.lease_times.v6_preferred,
-                    valid_life: config.lease_times.v6_valid,
-                    opts: DhcpOptions::new(),
-                }));
-                // add IA_NA information to Reply message
-                reply_opts.insert(DhcpOption::IANA(IANA {
-                    id: iana.id,
-                    t1: config.lease_times.v6_renewal,
-                    t2: config.lease_times.v6_rebinding,
-                    opts: ia_na_opts,
-                }));
-            }
-
-            if let Some(iapd) = msg.ia_pd() {
-                let mut ia_pd_opts = DhcpOptions::new();
-                ia_pd_opts.insert(DhcpOption::IAPrefix(IAPrefix {
-                    preferred_lifetime: config.lease_times.v6_preferred,
-                    valid_lifetime: config.lease_times.v6_valid,
-                    prefix_len: reservation.ipv6_pd.prefix_len(),
-                    prefix_ip: reservation.ipv6_pd.addr(),
-                    opts: DhcpOptions::new(),
-                }));
-                // add IA_PD information to Reply message
-                reply_opts.insert(DhcpOption::IAPD(IAPD {
-                    id: iapd.id,
-                    t1: config.lease_times.v6_renewal,
-                    t2: config.lease_times.v6_rebinding,
-                    opts: ia_pd_opts,
-                }));
-            }
-
-            (Some(reservation.clone()), Some(match_info))
-        }
-        None => {
-            // RFC 8415 Section 18.4.2: If the server cannot find a client entry for the IA,
-            // the server returns the IA containing no addresses/prefixes with a Status Code
-            // option set to NoBinding in the Reply message.
-            for opt in msg.opts().iter() {
-                match opt {
-                    DhcpOption::IANA(iana) => {
-                        let mut iana_new = iana.clone();
-                        // Zero out lifetimes for any addresses
-                        for ia_opt in iana_new.opts.iter_mut() {
-                            if let DhcpOption::IAAddr(addr) = ia_opt {
-                                addr.valid_life = 0;
-                                addr.preferred_life = 0;
-                            }
-                        }
-                        // Add NoBinding status inside the IA option per RFC 8415
-                        iana_new
-                            .opts
-                            .insert(DhcpOption::StatusCode(dhcproto::v6::StatusCode {
-                                status: dhcproto::v6::Status::NoBinding,
-                                msg: "No binding for this IA".into(),
-                            }));
-                        reply_opts.insert(DhcpOption::IANA(iana_new));
-                    }
-                    DhcpOption::IAPD(iapd) => {
-                        let mut iapd_new = iapd.clone();
-                        // Zero out lifetimes for any prefixes
-                        for ia_opt in iapd_new.opts.iter_mut() {
-                            if let DhcpOption::IAPrefix(prefix) = ia_opt {
-                                prefix.valid_lifetime = 0;
-                                prefix.preferred_lifetime = 0;
-                            }
-                        }
-                        // Add NoBinding status inside the IA option per RFC 8415
-                        iapd_new
-                            .opts
-                            .insert(DhcpOption::StatusCode(dhcproto::v6::StatusCode {
-                                status: dhcproto::v6::Status::NoBinding,
-                                msg: "No binding for this IA".into(),
-                            }));
-                        reply_opts.insert(DhcpOption::IAPD(iapd_new));
-                    }
-                    _ => (),
-                }
-            }
-            (None, None)
-        }
-    };
-
-    reply_opts.insert(DhcpOption::ServerId(config.v6_server_id.bytes.clone()));
-    reply_opts.insert(DhcpOption::ClientId(client_id.bytes));
-    reply_opts.insert(DhcpOption::DomainNameServers(config.dns_v6.clone()));
-    DhcpV6Response::Message(ResponseMessage {
-        message: reply,
-        reservation,
-        reservation_match: match_info,
-    })
+    extend_reservation(config, reservations, leases, msg, relay_msg, client_id)
 }
 
 fn handle_request(
@@ -392,15 +282,15 @@ fn handle_request(
             opts.insert(DhcpOption::DomainNameServers(config.dns_v6.clone()));
             DhcpV6Response::Message(ResponseMessage {
                 message: reply,
-                reservation: Some(reservation),
-                reservation_match: Some(match_info),
+                reservation,
+                reservation_match: match_info,
             })
         }
         None => DhcpV6Response::NoResponse(NoResponse::NoReservation),
     }
 }
 
-/// Handle Rebind messages per RFC 8415 Section 18.4.5
+/// Handle Rebind messages per RFC 8415 Section 18.3.5
 ///
 /// Rebind is similar to Renew, but the client sends it to any available server
 /// (not specifically to the server that originally assigned the lease).
@@ -420,16 +310,31 @@ fn handle_rebind(
         None => return DhcpV6Response::NoResponse(NoResponse::NoClientId),
     };
 
-    // RFC 8415 Section 18.4.5: Rebind messages should NOT contain a Server Identifier
-    // If present, we can still process it but it's unusual
+    // RFC 8415 §16.7: servers MUST discard a Rebind that includes a Server
+    // Identifier option.
     if msg.server_id().is_some() {
-        debug!("Rebind message contains Server ID (unusual but allowed)");
+        return DhcpV6Response::NoResponse(NoResponse::UnexpectedServerId);
     }
 
-    let mut reply = Message::new_with_id(MessageType::Reply, msg.xid());
-    let reply_opts = reply.opts_mut();
+    extend_reservation(config, reservations, leases, msg, relay_msg, client_id)
+}
 
-    let reserved_address = find_reservation(
+/// Shared Renew/Rebind reply: extend the reserved address and prefix.
+///
+/// On a miss, stay silent rather than replying NoBinding (RFC 8415 §18.3.4,
+/// §18.3.5). A miss isn't authoritative: an HA peer, or this server after a
+/// restart, may not have learned the client's mac -> option82 binding yet.
+/// NoBinding would race the peer's valid Reply and could revoke the lease.
+/// The client keeps its lease and retries, and Rebind reaches every server.
+fn extend_reservation(
+    config: &Config,
+    reservations: &ReservationDb,
+    leases: &Opt82Cache,
+    msg: &Message,
+    relay_msg: &RelayMessage,
+    client_id: crate::types::Duid,
+) -> DhcpV6Response {
+    let Some((reservation, match_info)) = find_reservation(
         reservations,
         leases,
         &config.option1837_extractors,
@@ -437,87 +342,47 @@ fn handle_rebind(
         relay_msg,
         msg,
         &client_id,
-    );
-
-    let (reservation, match_info) = match reserved_address {
-        Some((ref reservation, match_info)) => {
-            if let Some(iana) = msg.ia_na() {
-                let mut ia_na_opts = DhcpOptions::new();
-                ia_na_opts.insert(DhcpOption::IAAddr(IAAddr {
-                    addr: reservation.ipv6_na,
-                    preferred_life: config.lease_times.v6_preferred,
-                    valid_life: config.lease_times.v6_valid,
-                    opts: DhcpOptions::new(),
-                }));
-                reply_opts.insert(DhcpOption::IANA(IANA {
-                    id: iana.id,
-                    t1: config.lease_times.v6_renewal,
-                    t2: config.lease_times.v6_rebinding,
-                    opts: ia_na_opts,
-                }));
-            }
-
-            if let Some(iapd) = msg.ia_pd() {
-                let mut ia_pd_opts = DhcpOptions::new();
-                ia_pd_opts.insert(DhcpOption::IAPrefix(IAPrefix {
-                    preferred_lifetime: config.lease_times.v6_preferred,
-                    valid_lifetime: config.lease_times.v6_valid,
-                    prefix_len: reservation.ipv6_pd.prefix_len(),
-                    prefix_ip: reservation.ipv6_pd.addr(),
-                    opts: DhcpOptions::new(),
-                }));
-                reply_opts.insert(DhcpOption::IAPD(IAPD {
-                    id: iapd.id,
-                    t1: config.lease_times.v6_renewal,
-                    t2: config.lease_times.v6_rebinding,
-                    opts: ia_pd_opts,
-                }));
-            }
-
-            (Some(reservation.clone()), Some(match_info))
-        }
-        None => {
-            // RFC 8415 Section 18.4.5: Same as Renew - return IAs with NoBinding status
-            for opt in msg.opts().iter() {
-                match opt {
-                    DhcpOption::IANA(iana) => {
-                        let mut iana_new = iana.clone();
-                        for ia_opt in iana_new.opts.iter_mut() {
-                            if let DhcpOption::IAAddr(addr) = ia_opt {
-                                addr.valid_life = 0;
-                                addr.preferred_life = 0;
-                            }
-                        }
-                        iana_new
-                            .opts
-                            .insert(DhcpOption::StatusCode(dhcproto::v6::StatusCode {
-                                status: dhcproto::v6::Status::NoBinding,
-                                msg: "No binding for this IA".into(),
-                            }));
-                        reply_opts.insert(DhcpOption::IANA(iana_new));
-                    }
-                    DhcpOption::IAPD(iapd) => {
-                        let mut iapd_new = iapd.clone();
-                        for ia_opt in iapd_new.opts.iter_mut() {
-                            if let DhcpOption::IAPrefix(prefix) = ia_opt {
-                                prefix.valid_lifetime = 0;
-                                prefix.preferred_lifetime = 0;
-                            }
-                        }
-                        iapd_new
-                            .opts
-                            .insert(DhcpOption::StatusCode(dhcproto::v6::StatusCode {
-                                status: dhcproto::v6::Status::NoBinding,
-                                msg: "No binding for this IA".into(),
-                            }));
-                        reply_opts.insert(DhcpOption::IAPD(iapd_new));
-                    }
-                    _ => (),
-                }
-            }
-            (None, None)
-        }
+    ) else {
+        return DhcpV6Response::NoResponse(NoResponse::NoReservation);
     };
+
+    let mut reply = Message::new_with_id(MessageType::Reply, msg.xid());
+    let reply_opts = reply.opts_mut();
+
+    // Always answer with the reservation, whatever addresses the client sent.
+    // TODO: should this scan for multiple IANA options?
+    if let Some(iana) = msg.ia_na() {
+        let mut ia_na_opts = DhcpOptions::new();
+        ia_na_opts.insert(DhcpOption::IAAddr(IAAddr {
+            addr: reservation.ipv6_na,
+            preferred_life: config.lease_times.v6_preferred,
+            valid_life: config.lease_times.v6_valid,
+            opts: DhcpOptions::new(),
+        }));
+        reply_opts.insert(DhcpOption::IANA(IANA {
+            id: iana.id,
+            t1: config.lease_times.v6_renewal,
+            t2: config.lease_times.v6_rebinding,
+            opts: ia_na_opts,
+        }));
+    }
+
+    if let Some(iapd) = msg.ia_pd() {
+        let mut ia_pd_opts = DhcpOptions::new();
+        ia_pd_opts.insert(DhcpOption::IAPrefix(IAPrefix {
+            preferred_lifetime: config.lease_times.v6_preferred,
+            valid_lifetime: config.lease_times.v6_valid,
+            prefix_len: reservation.ipv6_pd.prefix_len(),
+            prefix_ip: reservation.ipv6_pd.addr(),
+            opts: DhcpOptions::new(),
+        }));
+        reply_opts.insert(DhcpOption::IAPD(IAPD {
+            id: iapd.id,
+            t1: config.lease_times.v6_renewal,
+            t2: config.lease_times.v6_rebinding,
+            opts: ia_pd_opts,
+        }));
+    }
 
     reply_opts.insert(DhcpOption::ServerId(config.v6_server_id.bytes.clone()));
     reply_opts.insert(DhcpOption::ClientId(client_id.bytes));
@@ -560,7 +425,7 @@ pub fn handle_message(
         //   within IA_PD options (see Section 21.21) for the delegated prefixes
         //   assigned to the IAs.
         MessageType::Renew => handle_renew(config, reservations, leases, msg, relay_msg),
-        // RFC 8415 Section 18.4.5: Rebind is like Renew but sent to any server
+        // RFC 8415 Section 18.3.5: Rebind is like Renew but sent to any server
         // when the client can't reach the original server
         MessageType::Rebind => handle_rebind(config, reservations, leases, msg, relay_msg),
         _ => {

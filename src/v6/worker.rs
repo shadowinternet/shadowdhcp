@@ -137,6 +137,7 @@ pub fn v6_worker(
                                 option1837.as_ref().and_then(|o| o.interface.as_deref());
                             let remote_id = option1837.as_ref().and_then(|o| o.remote.as_deref());
                             info!(
+                                message_type = ?inner_msg.msg_type(),
                                 duid = duid.as_deref(),
                                 mac = mac.as_deref(),
                                 interface_id,
@@ -189,8 +190,8 @@ pub fn v6_worker(
                                         inner_msg,
                                         &msg,
                                         relay_addr,
-                                        resp.reservation.as_deref(),
-                                        resp.reservation_match,
+                                        Some(&resp.reservation),
+                                        Some(resp.reservation_match),
                                         "EncodeFailed",
                                     );
                                     sinks.send(DhcpEvent::V6(event));
@@ -207,26 +208,17 @@ pub fn v6_worker(
                                         .and_then(|b| Duid::new(b.to_vec()))
                                         .map(|d| d.to_string());
                                     let mac = msg.hw_addr().map(|m| m.to_string());
-                                    match resp.reservation.as_deref() {
-                                        Some(reservation) => info!(
-                                            message_type = ?reply_type,
-                                            mac = mac.as_deref(),
-                                            duid = duid.as_deref(),
-                                            na = %reservation.ipv6_na,
-                                            pd = %reservation.ipv6_pd,
-                                            method = resp.reservation_match.map(|m| m.method),
-                                            relay = %src,
-                                            xid = ?inner_msg.xid(),
-                                            "DHCPv6 lease granted"
-                                        ),
-                                        None => info!(
-                                            mac = mac.as_deref(),
-                                            duid = duid.as_deref(),
-                                            relay = %src,
-                                            xid = ?inner_msg.xid(),
-                                            "DHCPv6 Reply sent with NoBinding — no reservation for renewing client"
-                                        ),
-                                    }
+                                    info!(
+                                        message_type = ?reply_type,
+                                        mac = mac.as_deref(),
+                                        duid = duid.as_deref(),
+                                        na = %resp.reservation.ipv6_na,
+                                        pd = %resp.reservation.ipv6_pd,
+                                        method = resp.reservation_match.method,
+                                        relay = %src,
+                                        xid = ?inner_msg.xid(),
+                                        "DHCPv6 lease granted"
+                                    );
                                 }
                                 if let (Some(sinks), Some(relay_addr)) =
                                     (&event_channel, relay_addr)
@@ -235,8 +227,8 @@ pub fn v6_worker(
                                         inner_msg,
                                         &msg,
                                         relay_addr,
-                                        resp.reservation.as_deref(),
-                                        resp.reservation_match,
+                                        Some(&resp.reservation),
+                                        Some(resp.reservation_match),
                                     );
                                     sinks.send(DhcpEvent::V6(event));
                                 }
@@ -250,8 +242,8 @@ pub fn v6_worker(
                                         inner_msg,
                                         &msg,
                                         relay_addr,
-                                        resp.reservation.as_deref(),
-                                        resp.reservation_match,
+                                        Some(&resp.reservation),
+                                        Some(resp.reservation_match),
                                         "SendFailed",
                                     );
                                     sinks.send(DhcpEvent::V6(event));

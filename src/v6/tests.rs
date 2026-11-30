@@ -328,17 +328,16 @@ fn renew_with_incorrect_iana_address_returns_reserved_address() {
     );
 }
 
-// Generated with GPT-5.2 instant
+/// No reservation: stay silent rather than NoBinding, which an HA peer or a
+/// cold option82 cache can't answer authoritatively (see `extend_reservation`).
 #[test]
-fn renew_no_reservation_returns_no_binding() {
+fn renew_no_reservation_is_silent() {
     let (config, reservations, leases) = create_env();
 
     let mut msg = Message::new(MessageType::Renew);
     let opts = msg.opts_mut();
-
-    opts.insert(DhcpOption::ClientId(vec![0xde, 0xad, 0xbe, 0xff]));
+    opts.insert(DhcpOption::ClientId(vec![0xde, 0xad, 0xbe, 0xef]));
     opts.insert(DhcpOption::ServerId(config.v6_server_id.bytes.clone()));
-
     opts.insert(DhcpOption::IANA(IANA {
         id: 1,
         t1: 0,
@@ -356,64 +355,21 @@ fn renew_no_reservation_returns_no_binding() {
     }));
 
     let relay_msg = create_relay_forw(&msg);
-
-    let resp = match crate::v6::handlers::handle_message(
-        &config,
-        &reservations,
-        &leases,
-        &msg,
-        &relay_msg,
-    ) {
-        crate::v6::handlers::DhcpV6Response::Message(resp) => resp.message,
-        _ => panic!("Expected Reply"),
-    };
-
-    let message_level_status = resp
-        .opts()
-        .iter()
-        .find(|opt| matches!(opt, DhcpOption::StatusCode(_)));
-    assert!(
-        message_level_status.is_none(),
-        "StatusCode should NOT be at message level per RFC 8415"
-    );
-
-    let returned_iana = resp.ia_na().expect("Reply missing IANA");
-
-    let returned_addr = returned_iana
-        .opts
-        .iter()
-        .find_map(|opt| match opt {
-            DhcpOption::IAAddr(addr) => Some(addr),
-            _ => None,
-        })
-        .expect("Returned IANA missing IAAddr");
-
-    assert_eq!(returned_addr.preferred_life, 0);
-    assert_eq!(returned_addr.valid_life, 0);
-
-    // Verify StatusCode is inside the IA_NA option
-    let ia_status = returned_iana
-        .opts
-        .iter()
-        .find_map(|opt| match opt {
-            DhcpOption::StatusCode(code) => Some(code),
-            _ => None,
-        })
-        .expect("IA_NA missing StatusCode - should be inside IA per RFC 8415");
-    assert_eq!(ia_status.status, dhcproto::v6::Status::NoBinding);
+    assert!(matches!(
+        crate::v6::handlers::handle_message(&config, &reservations, &leases, &msg, &relay_msg),
+        DhcpV6Response::NoResponse(crate::v6::handlers::NoResponse::NoReservation)
+    ));
 }
 
-/// RFC 8415 Section 18.4.2: Verify NoBinding status is inside IA_PD option too
+/// Same for an IA_PD-only Renew.
 #[test]
-fn renew_no_reservation_returns_no_binding_in_iapd() {
+fn renew_no_reservation_iapd_is_silent() {
     let (config, reservations, leases) = create_env();
 
     let mut msg = Message::new(MessageType::Renew);
     let opts = msg.opts_mut();
-
-    opts.insert(DhcpOption::ClientId(vec![0xde, 0xad, 0xbe, 0xff]));
+    opts.insert(DhcpOption::ClientId(vec![0xde, 0xad, 0xbe, 0xef]));
     opts.insert(DhcpOption::ServerId(config.v6_server_id.bytes.clone()));
-
     opts.insert(DhcpOption::IAPD(IAPD {
         id: 1,
         t1: 0,
@@ -421,10 +377,10 @@ fn renew_no_reservation_returns_no_binding_in_iapd() {
         opts: {
             let mut o = DhcpOptions::new();
             o.insert(DhcpOption::IAPrefix(IAPrefix {
-                prefix_ip: "2001:db8:abcd::".parse().unwrap(),
-                prefix_len: 56,
                 preferred_lifetime: 100,
                 valid_lifetime: 200,
+                prefix_len: 56,
+                prefix_ip: "2001:db8:1234::".parse().unwrap(),
                 opts: DhcpOptions::new(),
             }));
             o
@@ -432,53 +388,10 @@ fn renew_no_reservation_returns_no_binding_in_iapd() {
     }));
 
     let relay_msg = create_relay_forw(&msg);
-
-    let resp = match crate::v6::handlers::handle_message(
-        &config,
-        &reservations,
-        &leases,
-        &msg,
-        &relay_msg,
-    ) {
-        DhcpV6Response::Message(resp) => resp.message,
-        _ => panic!("Expected Reply"),
-    };
-
-    // Verify no message-level StatusCode
-    let message_level_status = resp
-        .opts()
-        .iter()
-        .find(|opt| matches!(opt, DhcpOption::StatusCode(_)));
-    assert!(
-        message_level_status.is_none(),
-        "StatusCode should NOT be at message level per RFC 8415"
-    );
-
-    let returned_iapd = resp.ia_pd().expect("Reply missing IA_PD");
-
-    // Verify lifetimes are zeroed
-    let returned_prefix = returned_iapd
-        .opts
-        .iter()
-        .find_map(|opt| match opt {
-            DhcpOption::IAPrefix(prefix) => Some(prefix),
-            _ => None,
-        })
-        .expect("Returned IA_PD missing IAPrefix");
-
-    assert_eq!(returned_prefix.preferred_lifetime, 0);
-    assert_eq!(returned_prefix.valid_lifetime, 0);
-
-    // Verify StatusCode is inside the IA_PD option
-    let ia_status = returned_iapd
-        .opts
-        .iter()
-        .find_map(|opt| match opt {
-            DhcpOption::StatusCode(code) => Some(code),
-            _ => None,
-        })
-        .expect("IA_PD missing StatusCode - should be inside IA per RFC 8415");
-    assert_eq!(ia_status.status, dhcproto::v6::Status::NoBinding);
+    assert!(matches!(
+        crate::v6::handlers::handle_message(&config, &reservations, &leases, &msg, &relay_msg),
+        DhcpV6Response::NoResponse(crate::v6::handlers::NoResponse::NoReservation)
+    ));
 }
 
 // Generated with GPT-5.2 instant
@@ -1110,7 +1023,7 @@ fn request_response_has_correct_t1_t2() {
     );
 }
 
-/// RFC 8415 Section 18.4.5: Rebind works without Server ID (unlike Renew)
+/// RFC 8415 Section 18.2.5: Rebind works without Server ID (unlike Renew)
 #[test]
 fn rebind_works_without_server_id() {
     let (config, reservations, leases) = create_env();
@@ -1186,9 +1099,9 @@ fn rebind_works_without_server_id() {
     assert_eq!(returned_pd, reservation.ipv6_pd);
 }
 
-/// RFC 8415: Rebind with no reservation returns NoBinding in IA options
+/// Same for Rebind (RFC 8415 §18.3.5 permits discarding).
 #[test]
-fn rebind_no_reservation_returns_no_binding() {
+fn rebind_no_reservation_is_silent() {
     let (config, reservations, leases) = create_env();
 
     let mut msg = Message::new(MessageType::Rebind);
@@ -1211,42 +1124,10 @@ fn rebind_no_reservation_returns_no_binding() {
     }));
 
     let relay_msg = create_relay_forw(&msg);
-
-    let resp = match crate::v6::handlers::handle_message(
-        &config,
-        &reservations,
-        &leases,
-        &msg,
-        &relay_msg,
-    ) {
-        DhcpV6Response::Message(resp) => resp.message,
-        _ => panic!("Expected Reply response"),
-    };
-
-    let returned_iana = resp.ia_na().expect("Reply missing IA_NA");
-
-    // Verify NoBinding status is inside IA option
-    let ia_status = returned_iana
-        .opts
-        .iter()
-        .find_map(|opt| match opt {
-            DhcpOption::StatusCode(code) => Some(code),
-            _ => None,
-        })
-        .expect("IA_NA missing StatusCode");
-    assert_eq!(ia_status.status, dhcproto::v6::Status::NoBinding);
-
-    // Verify lifetimes are zeroed
-    let returned_addr = returned_iana
-        .opts
-        .iter()
-        .find_map(|opt| match opt {
-            DhcpOption::IAAddr(addr) => Some(addr),
-            _ => None,
-        })
-        .expect("IA_NA missing IAAddr");
-    assert_eq!(returned_addr.preferred_life, 0);
-    assert_eq!(returned_addr.valid_life, 0);
+    assert!(matches!(
+        crate::v6::handlers::handle_message(&config, &reservations, &leases, &msg, &relay_msg),
+        DhcpV6Response::NoResponse(crate::v6::handlers::NoResponse::NoReservation)
+    ));
 }
 
 /// Verify that Renew response contains correct T1/T2 values per RFC 8415
@@ -1330,4 +1211,152 @@ fn renew_response_has_correct_t1_t2() {
         LeaseTimes::default().v6_rebinding,
         "IA_PD T2 should be LeaseTimes::default().v6_rebinding"
     );
+}
+
+/// HA / restart: one Option 82 reservation, matched in v6 only via the
+/// mac -> option82 cache, and a relay-forw carrying the client's MAC.
+fn opt82_env(msg_type: MessageType) -> (Config, ReservationDb, Option82, Message, RelayMessage) {
+    let opt82 = Option82 {
+        circuit: Some("99-11-22-33-44-55".into()),
+        remote: Some("eth2:100".into()),
+        subscriber: None,
+    };
+    let reservations = ReservationDb::from(vec![Reservation {
+        ipv4: Ipv4Addr::new(192, 168, 0, 20),
+        ipv6_na: "2001:db8::20".parse().unwrap(),
+        ipv6_pd: "2001:db8:200::/56".parse::<Ipv6Net>().unwrap(),
+        mac: None,
+        duid: None,
+        option82: Some(opt82.clone()),
+        option1837: None,
+    }]);
+    let (config, _, _) = create_env();
+
+    let mut msg = Message::new(msg_type);
+    let opts = msg.opts_mut();
+    opts.insert(DhcpOption::ClientId(vec![0x00, 0x01, 0x02]));
+    if msg_type == MessageType::Renew {
+        opts.insert(DhcpOption::ServerId(config.v6_server_id.bytes.clone()));
+    }
+    opts.insert(DhcpOption::IAPD(IAPD {
+        id: 1,
+        t1: 0,
+        t2: 0,
+        opts: {
+            let mut o = DhcpOptions::new();
+            o.insert(DhcpOption::IAPrefix(IAPrefix {
+                preferred_lifetime: 100,
+                valid_lifetime: 200,
+                prefix_len: 56,
+                prefix_ip: "2001:db8:200::".parse().unwrap(),
+                opts: DhcpOptions::new(),
+            }));
+            o
+        },
+    }));
+
+    let mut relay_msg = create_relay_forw(&msg);
+    relay_msg
+        .opts
+        .insert(DhcpOption::ClientLinklayerAddress(ClientLinklayerAddress {
+            address_type: 1,
+            address: RESERVATION_MAC.to_array().to_vec(),
+        }));
+
+    (config, reservations, opt82, msg, relay_msg)
+}
+
+/// A freshly restarted HA peer (empty cache) stays silent on Renew and
+/// Rebind rather than revoking the lease, while the warm peer answers.
+#[test]
+fn cold_opt82_cache_stays_silent_warm_peer_replies() {
+    for msg_type in [MessageType::Renew, MessageType::Rebind] {
+        let (config, reservations, opt82, msg, relay_msg) = opt82_env(msg_type);
+
+        let cold = Opt82Cache::new();
+        match crate::v6::handlers::handle_message(&config, &reservations, &cold, &msg, &relay_msg) {
+            DhcpV6Response::NoResponse(crate::v6::handlers::NoResponse::NoReservation) => (),
+            DhcpV6Response::NoResponse(other) => {
+                panic!(
+                    "{msg_type:?}: expected NoReservation, got {}",
+                    other.as_str()
+                )
+            }
+            DhcpV6Response::Message(resp) => {
+                panic!("{msg_type:?}: cold node replied: {:?}", resp.message)
+            }
+        }
+
+        let warm = Opt82Cache::new();
+        warm.insert_mac_option82_binding(&RESERVATION_MAC, &opt82);
+        let resp = match crate::v6::handlers::handle_message(
+            &config,
+            &reservations,
+            &warm,
+            &msg,
+            &relay_msg,
+        ) {
+            DhcpV6Response::Message(resp) => resp.message,
+            DhcpV6Response::NoResponse(r) => {
+                panic!("{msg_type:?}: warm node silent: {}", r.as_str())
+            }
+        };
+        assert_eq!(
+            resp.ia_pd_prefix().unwrap(),
+            "2001:db8:200::/56".parse::<Ipv6Net>().unwrap()
+        );
+    }
+}
+
+/// Server-ID gating for a client that *has* a reservation, so any reply would
+/// mean the check was skipped. HA pairs rely on this with a shared DUID.
+fn server_id_gate(msg_type: MessageType, server_id: Option<Vec<u8>>) -> DhcpV6Response {
+    let (config, reservations, leases) = create_env();
+    let mut msg = Message::new(msg_type);
+    let opts = msg.opts_mut();
+    opts.insert(DhcpOption::ClientId(vec![0xaa, 0xbb, 0xcc]));
+    if let Some(id) = server_id {
+        opts.insert(DhcpOption::ServerId(id));
+    }
+    opts.insert(DhcpOption::IANA(IANA {
+        id: 1,
+        t1: 0,
+        t2: 0,
+        opts: DhcpOptions::new(),
+    }));
+    let relay_msg = create_relay_forw(&msg);
+    crate::v6::handlers::handle_message(&config, &reservations, &leases, &msg, &relay_msg)
+}
+
+#[test]
+fn server_id_gating() {
+    use crate::v6::handlers::NoResponse;
+    let (config, _, _) = create_env();
+    let ours = config.v6_server_id.bytes.clone();
+    let other = vec![9, 9, 9, 9];
+
+    for msg_type in [MessageType::Renew, MessageType::Request] {
+        assert!(matches!(
+            server_id_gate(msg_type, Some(ours.clone())),
+            DhcpV6Response::Message(_)
+        ));
+        assert!(matches!(
+            server_id_gate(msg_type, Some(other.clone())),
+            DhcpV6Response::NoResponse(NoResponse::WrongServerId)
+        ));
+        assert!(matches!(
+            server_id_gate(msg_type, None),
+            DhcpV6Response::NoResponse(NoResponse::NoServerId)
+        ));
+    }
+
+    // RFC 8415 §16.7: Rebind carrying a Server Identifier is discarded.
+    assert!(matches!(
+        server_id_gate(MessageType::Rebind, None),
+        DhcpV6Response::Message(_)
+    ));
+    assert!(matches!(
+        server_id_gate(MessageType::Rebind, Some(ours)),
+        DhcpV6Response::NoResponse(NoResponse::UnexpectedServerId)
+    ));
 }

@@ -64,7 +64,9 @@ The `events.clickhouse` block holds the connection details; its presence enables
 
 The opt82→mac binding cache is in-memory only — it's repopulated as v4 clients renew. If the server restarts, the cache is empty until each v4 client transacts again. Until then, any v6 reservation that matches purely via opt82 (no DUID, no opt18/37, no MAC) cannot be served.
 
-The default `v6_lease_time = 12 * v4_lease_time` keeps that window small: with the default 1 hour v4 lease, all v4 clients refresh within 30 minutes of a restart, while v6 leases are 12 hours long, so the probability of a v6 lease expiring inside the refresh window is small (~4%). Clients whose v6 happens to expire in that window fall back to Solicit and self-heal on the next v4 transaction from their router. Clients renewing v6 (not expiring) just retransmit through the gap and pick up the next time the cache is populated — no lease loss.
+The default `v6_lease_time = 12 * v4_lease_time` makes that window harmless. The server ignores unicast DHCPv4 renewals (they carry no relay information), so v4 clients refill the cache when they rebind through the relay at T2, 0.875 × the v4 lease: about 52 minutes with the default 1 hour lease. A v6 client renews at T1, a quarter of the valid lifetime (3 hours by default), so it always has at least 9 hours of lease left, far longer than the refill window. A client whose Renew falls inside the window gets no reply, retransmits, and is answered once its router's next v4 rebind fills the cache. No v6 lease expires.
+
+This works because the server stays silent on any DHCPv6 Renew or Rebind it can't match to a reservation, instead of replying `NoBinding` as RFC 8415 §18.3.4 specifies for Renew. A miss isn't authoritative: a cold cache, or an HA peer that hasn't learned the client yet, can't tell "no reservation" from "not learned yet", and a `NoBinding` would revoke a lease that is still valid. The trade-off is that deleting or reassigning a reservation doesn't revoke the old client's v6 lease; it runs out at its valid lifetime instead (up to 12 hours by default). If you move an address or prefix to another customer, the old customer can keep using it until then, and the relay may keep its route. Hold reclaimed v6 addresses and prefixes for one `v6_lease_time` before reassigning them, or shorten `v6_lease_time`. DHCPv4 behaves the same way, with its shorter lease.
 
 If you don't use opt82-only reservations, the multiple is irrelevant; set whatever lease times suit you.
 
@@ -91,6 +93,8 @@ Example subnet:
 ### MAC extractors
 
 Methods for extracting MAC addresses from DHCPv6 messages for reservation matching. Extractors are tried in order until one succeeds.
+
+For each extractor, the server tries a direct MAC reservation and then the opt82→mac cache before moving on to the next extractor. With several extractors, if a client's extracted MACs match different reservations (one by MAC, another by Option 82 through the cache), the result depends on what's in the cache. A server with a cold cache can then pick a different reservation than a warm one, which matters in a [high availability](high-availability.md) pair. Avoid reservations that overlap like this.
 
 | Extractor | Description |
 |-----------|-------------|
