@@ -69,10 +69,10 @@ See [Installation on Alpine Linux](docs/installation-alpine.md) for a complete g
 * [Management](docs/management.md) - TCP management interface
 * [Events](docs/events.md) - Analytics events and ClickHouse setup
 * [Logging](docs/logging.md) - Logging to stdout or a rotating file
+* [High availability](docs/high-availability.md) - Active-active pair behind a multi-server relay
 
 ## Current limitations
 
-* No high availability
 * Single-threaded per protocol
 * No duplicate reservation checking
 * MAC to Option 82 bindings aren't persisted to disk

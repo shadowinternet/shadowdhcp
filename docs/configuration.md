@@ -7,7 +7,7 @@ Configuration is split across two files in the config directory (default current
 
 ## ids.json
 
-Server identifiers used in DHCP responses. These should be unique per server and stable across restarts.
+Server identifiers used in DHCP responses. These should be stable across restarts. In a [high availability](high-availability.md) pair, both servers must use the same identifiers.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
