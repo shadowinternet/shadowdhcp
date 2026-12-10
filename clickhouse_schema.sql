@@ -1,7 +1,6 @@
 -- ClickHouse schema for shadowdhcp analytics
 -- Run with (as your admin user, from a machine in the admin allowlist):
---   clickhouse-client --host <server> --port 9440 --secure \
---                     --user admin --password --multiquery < clickhouse_schema.sql
+--   clickhouse-client --host <server> --port 9440 --secure --user admin --password --multiquery < clickhouse_schema.sql
 
 -- =============================================================================
 -- Creating a restricted 'dhcp_writer' user
@@ -16,11 +15,8 @@
 --   * can only connect from the IP ranges you list
 --
 -- Connect as an admin user (one with access_management = 1) and run:
---
---   CREATE USER dhcp_writer
---       IDENTIFIED WITH bcrypt_password BY 'REPLACE_WITH_STRONG_PASSWORD'
---       HOST IP '2001:db8:abcd::/48',   -- v6 subnet your DHCP servers live on
---            IP '10.20.30.0/24';        -- v4 subnet (optional; list as many as needed)
+-- Second `IP ''` is optional.
+--   CREATE USER dhcp_writer IDENTIFIED WITH bcrypt_password BY 'REPLACE_WITH_STRONG_PASSWORD' HOST IP '2001:db8:abcd::/48', IP '10.20.30.0/24';
 --
 --   GRANT INSERT ON dhcp.* TO dhcp_writer;
 --
@@ -31,9 +27,7 @@
 --   DROP USER dhcp_writer;
 --
 -- Connect test from a DHCP server inside the allowlist:
---   clickhouse-client --host <server> --port 9440 --secure \
---                     --user dhcp_writer --password \
---                     --query "INSERT INTO dhcp.events_v4 (timestamp, success) VALUES (toUnixTimestamp64Milli(now64(3)), 1)"
+--   clickhouse-client --host <server> --port 9440 --secure --user dhcp_writer --password --query "INSERT INTO dhcp.events_v4 (timestamp, success) VALUES (toUnixTimestamp64Milli(now64(3)), 1)"
 -- =============================================================================
 
 CREATE DATABASE IF NOT EXISTS dhcp;
