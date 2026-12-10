@@ -14,22 +14,22 @@
 #   * Installs ClickHouse from the official apt repository (stable channel)
 #   * Enables the embedded clickhouse-keeper (ACME state is stored in Keeper)
 #   * Configures the built-in ACME client to obtain & auto-renew a Let's
-#     Encrypt certificate via HTTP-01 on port 80
-#   * Exposes encrypted endpoints for queries:
+#     Encrypt certificate via HTTP-01
+#   * Installs Caddy on port 80 (auto_https off) as an ACME-only reverse proxy:
+#       - Only `GET /.well-known/acme-challenge/*` is forwarded to ClickHouse's
+#         local HTTP listener (127.0.0.1:8080)
+#       - All other port 80 requests are dropped immediately (`abort`), so
+#         ClickHouse's HTTP API and /play web UI are never reachable on :80
+#   * Exposes encrypted endpoints on ClickHouse for queries:
 #       - https_port       443   (HTTPS interface)
 #       - tcp_port_secure  9440  (native TLS protocol)
-#     Plain tcp_port (9000) is disabled. http_port (80) is KEPT because the
-#     ACME HTTP-01 challenge requires it. Important caveats:
-#       - ClickHouse has no per-port ACL, so :80 will also accept authenticated
-#         HTTP queries. Any client that accidentally sends a password over
-#         http:// leaks it in plaintext. Tell all clients to use https:// or
-#         :9440 only.
-#       - The script prompts for allowed client IPv4/IPv6 CIDRs and pins the
-#         admin user's <networks> to that allowlist, so public scanners
-#         (including those probing :80) cannot authenticate even if they try.
+#     Plain tcp_port (9000) is disabled. Restrict 443 and 9440 in your firewall
+#     to your management/client networks only.
 #   * Creates an admin SQL user with a password and a network allowlist
 #     (IPv4/IPv6 CIDRs) supplied at prompt
 #   * Applies ClickHouse's recommended Linux tuning (sysctl, ulimits, THP)
+#     and lowers net.ipv4.ip_unprivileged_port_start to 80 so ClickHouse
+#     can bind :443 (and Caddy :80) without CAP_NET_BIND_SERVICE
 #   * Trims ClickHouse's own logging: server logs at warning level, the
 #     per-second profiling system tables disabled, and 14-30 day TTLs on the
 #     system logs that are kept (query_log, part_log, session_log, error_log)
@@ -139,9 +139,9 @@ fi
 LISTEN_HOST="$(ask 'listen_host for ClickHouse (use :: for dual-stack IPv4+IPv6, or 0.0.0.0 / a specific IP)' '::')"
 
 echo
-echo "Network allowlist for the admin user. ClickHouse <networks> ACLs are"
-echo "per-user across ALL ports (including :80), so pinning the admin to your"
-echo "real client subnets is the main defence against scanners probing :80."
+echo "Network allowlist for the admin user. ClickHouse <networks> ACLs pin"
+echo "the admin user to your real client/management subnets as defense-in-depth"
+echo "on top of your firewall."
 echo "Enter comma-separated CIDRs. Leave BOTH blank to lock admin to localhost."
 echo
 ADMIN_IPV4_CIDRS="$(ask 'Allowed IPv4 CIDRs for admin user (e.g. 10.0.0.0/8,203.0.113.5/32)' '')"
@@ -203,6 +203,7 @@ net.core.netdev_max_backlog     = 65535
 net.ipv4.tcp_max_syn_backlog    = 65535
 net.ipv4.tcp_fin_timeout        = 15
 net.ipv4.tcp_tw_reuse           = 1
+net.ipv4.ip_unprivileged_port_start = 80
 EOF
 
 cat >/etc/sysctl.d/99-clickhouse-host.conf <<'EOF'
@@ -221,6 +222,14 @@ EOF
 # Apply the container-safe file. Use `-e` so an unknown key (e.g. on a
 # non-Linux kernel) is a warning, not a fatal error.
 sysctl -e -p /etc/sysctl.d/99-clickhouse-container.conf >/dev/null
+
+UNPRIV_PORT_START="$(sysctl -n net.ipv4.ip_unprivileged_port_start 2>/dev/null || true)"
+if [[ "$UNPRIV_PORT_START" =~ ^[0-9]+$ ]] && (( UNPRIV_PORT_START <= 80 )); then
+    log "Verified net.ipv4.ip_unprivileged_port_start = $UNPRIV_PORT_START"
+else
+    warn "net.ipv4.ip_unprivileged_port_start is '${UNPRIV_PORT_START:-unknown}' (expected <= 80)."
+    warn "Caddy/ClickHouse may fail to bind ports 80 (ACME) and 443 (HTTPS)."
+fi
 
 if (( IN_CONTAINER )); then
     # Try the host-level file too -- harmless if it fails, and on privileged
@@ -295,14 +304,15 @@ if (( CH_MAJOR < 25 )) || { (( CH_MAJOR == 25 )) && (( CH_MINOR < 11 )); }; then
 fi
 
 #############################################
-# systemd overrides (ulimits + bind to <1024)
+# systemd overrides (ulimits)
 #############################################
-log "Applying systemd overrides (ulimits, bind <1024, hardening)"
+log "Applying systemd overrides (ulimits)"
 install -d -m 0755 /etc/systemd/system/clickhouse-server.service.d
-# The upstream ClickHouse unit already sets CapabilityBoundingSet and
-# AmbientCapabilities with the four caps it needs (CAP_NET_ADMIN,
-# CAP_IPC_LOCK, CAP_SYS_NICE, CAP_NET_BIND_SERVICE), so we do NOT redefine
-# them -- a drop-in would replace the upstream list rather than extend it.
+# Note: binding to ports 80 and 443 is enabled via
+# net.ipv4.ip_unprivileged_port_start=80 in /etc/sysctl.d/99-clickhouse-container.conf
+# rather than overriding systemd capabilities here (recent ClickHouse releases
+# do not retain/grant CAP_NET_BIND_SERVICE, and redefining CapabilityBoundingSet /
+# AmbientCapabilities in a drop-in can conflict with upstream units or LXC).
 cat >/etc/systemd/system/clickhouse-server.service.d/override.conf <<'EOF'
 [Service]
 LimitNOFILE=1048576
@@ -319,20 +329,28 @@ USERS_D=/etc/clickhouse-server/users.d
 install -d -m 0755 -o clickhouse -g clickhouse "$CONF_D" "$USERS_D"
 install -d -m 0750 -o clickhouse -g clickhouse /var/lib/clickhouse/coordination
 
-# 00-network.xml: disable plain ports, enable encrypted ones.
-# http_port 80 is KEPT because the ACME HTTP-01 challenge needs it.
+# 00-network.xml: disable unused plain ports, keep internal HTTP on 8080 for
+# ACME HTTP-01 behind Caddy (:80), and enable encrypted endpoints (443, 9440).
 # The `remove="1"` attribute tells ClickHouse to delete the matching default
 # from config.xml so we genuinely do not listen on those ports.
 log "Writing network config ($CONF_D/00-network.xml)"
-cat >"$CONF_D/00-network.xml" <<EOF
+{
+    cat <<EOF
 <clickhouse>
     <listen_host>$LISTEN_HOST</listen_host>
+EOF
+    # Ensure 127.0.0.1 is always bound so Caddy on :80 can reach 127.0.0.1:8080.
+    if [[ "$LISTEN_HOST" != "::" && "$LISTEN_HOST" != "0.0.0.0" && "$LISTEN_HOST" != "127.0.0.1" ]]; then
+        printf '    <listen_host>127.0.0.1</listen_host>\n'
+    fi
+    cat <<'EOF'
     <listen_try>true</listen_try>
 
-    <!-- HTTP-01 challenge endpoint (Let's Encrypt reaches us here). -->
-    <http_port>80</http_port>
+    <!-- Internal HTTP-01 challenge endpoint (proxied from Caddy on :80;
+         do NOT expose 8080 in your firewall). -->
+    <http_port>8080</http_port>
 
-    <!-- Encrypted endpoints: the only ports clients should use for queries. -->
+    <!-- Encrypted endpoints: restrict to management/client networks in firewall. -->
     <https_port>443</https_port>
     <tcp_port_secure>9440</tcp_port_secure>
 
@@ -346,6 +364,7 @@ cat >"$CONF_D/00-network.xml" <<EOF
     <keep_alive_timeout>10</keep_alive_timeout>
 </clickhouse>
 EOF
+} >"$CONF_D/00-network.xml"
 
 # 10-keeper.xml: embedded clickhouse-keeper (required by the ACME feature --
 # account key + issued cert live in Keeper's /clickhouse/acme path).
@@ -486,9 +505,6 @@ ADMIN_HASH="$(sha256_hex "$ADMIN_PASSWORD")"
 DEFAULT_HASH="$(sha256_hex "$DEFAULT_PASSWORD")"
 
 log "Writing admin user and locking down 'default' ($USERS_D/)"
-# ClickHouse <networks> is per-user across ALL ports (including :80). Pinning
-# the admin to the operator's real client CIDRs means a scanner probing :80
-# cannot authenticate even if it could reach the port.
 
 # Emit <ip>CIDR</ip> entries (one per line) from a comma-separated input.
 emit_networks() {
@@ -507,8 +523,7 @@ emit_networks() {
         <$ADMIN_USER>
             <password_sha256_hex>$ADMIN_HASH</password_sha256_hex>
             <networks>
-                <!-- Loopback is always allowed so you can admin from the
-                     server itself (clickhouse-client --host 127.0.0.1 / ::1). -->
+                <!-- Loopback is always allowed so you can admin locally from this server. -->
                 <ip>::1</ip>
                 <ip>127.0.0.1</ip>
 EOF
@@ -572,6 +587,46 @@ chown -R clickhouse:clickhouse "$CONF_D" "$USERS_D"
 find "$CONF_D" "$USERS_D" -type f -exec chmod 0640 {} \;
 
 #############################################
+# Caddy (port 80 ACME-only reverse proxy)
+#############################################
+log "Installing and configuring Caddy on :80 (ACME HTTP-01 only -> 127.0.0.1:8080)"
+# If re-running on an existing host where ClickHouse held :80, stop it first
+# so Caddy can bind :80 cleanly before ClickHouse starts on :8080.
+systemctl stop clickhouse-server 2>/dev/null || true
+
+apt-get install -y caddy
+cat >/etc/caddy/Caddyfile <<'EOF'
+{
+	auto_https off
+	admin off
+}
+
+:80 {
+	@acme {
+		method GET
+		host __DOMAIN__
+		expression `{http.request.orig_uri}.matches(r'^/\.well-known/acme-challenge/[A-Za-z0-9_-]{1,128}$')`
+	}
+	handle @acme {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up -Authorization
+			header_up -X-ClickHouse-User
+			header_up -X-ClickHouse-Key
+			header_up -X-ClickHouse-Quota
+		}
+	}
+	handle {
+		abort
+	}
+}
+EOF
+sed -i "s|__DOMAIN__|$DOMAIN|" /etc/caddy/Caddyfile
+caddy fmt --overwrite /etc/caddy/Caddyfile
+caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || caddy validate --config /etc/caddy/Caddyfile
+systemctl enable caddy
+systemctl restart caddy
+
+#############################################
 # Start ClickHouse
 # (Firewall rules are NOT configured by this script -- configure your Proxmox
 # datacenter / node / container firewall using the port summary at the end.)
@@ -580,14 +635,30 @@ log "Enabling and starting clickhouse-server"
 systemctl enable clickhouse-server
 systemctl restart clickhouse-server
 
-log "Waiting up to 120s for ClickHouse to open its TLS port and for ACME to issue a certificate"
+log "Waiting up to 120s for Caddy (:80) and ClickHouse (:8080, :443, :9440) to start listening"
+CH_READY=0
 for i in $(seq 1 24); do
-    if ss -H -ltn 'sport = :9440' | grep -q LISTEN; then
-        log "tcp_port_secure (9440) is listening"
+    if ss -H -ltn 'sport = :80' | grep -q LISTEN \
+        && ss -H -ltn 'sport = :8080' | grep -q LISTEN \
+        && ss -H -ltn 'sport = :443' | grep -q LISTEN \
+        && ss -H -ltn 'sport = :9440' | grep -q LISTEN; then
+        CH_READY=1
+        log "Services are listening on ports 80 (Caddy), 8080, 443, and 9440 (ClickHouse)"
         break
     fi
     sleep 5
 done
+
+if (( ! CH_READY )); then
+    warn "Not all expected ports (80, 8080, 443, 9440) are listening after 120s:"
+    for port in 80 8080 443 9440; do
+        if ! ss -H -ltn "sport = :$port" | grep -q LISTEN; then
+            warn "  - port :$port is NOT listening"
+        fi
+    done
+    warn "Inspect listening sockets with: ss -ltnp | grep -E 'caddy|clickhouse'"
+    warn "Inspect logs with: journalctl -u caddy -u clickhouse-server -n 100 --no-pager"
+fi
 
 #############################################
 # Final verification
@@ -595,15 +666,23 @@ done
 echo
 log "Install complete. Quick verification:"
 echo
+echo "  - Check listening ports (Caddy on :80; ClickHouse on :8080, :443, :9440):"
+echo "      ss -ltnp | grep -E 'caddy|clickhouse'"
+echo
+echo "  - Confirm port 80 drops non-ACME requests:"
+echo "      curl -v http://$DOMAIN/play    # should close/reset connection"
+echo
 echo "  - Check the server log for ACME progress:"
 echo "      journalctl -u clickhouse-server -n 200 --no-pager | grep -iE 'acme|ssl|certificate'"
 echo
-echo "  - Test the HTTPS interface from another host:"
+echo "  - Test the HTTPS interface from an allowed client:"
 echo "      curl -v https://$DOMAIN/ping"
 echo
 echo "  - Test the native TLS protocol:"
-echo "      clickhouse-client --host $DOMAIN --port 9440 --secure \\"
-echo "          --user $ADMIN_USER --password --query 'SELECT version()'"
+echo "      clickhouse-client --host $DOMAIN --port 9440 --secure --user $ADMIN_USER --password --query 'SELECT version()'"
+echo
+echo "  - Load the shadowdhcp schema over TLS:"
+echo "      clickhouse-client --host $DOMAIN --port 9440 --secure --user $ADMIN_USER --password --multiquery < clickhouse_schema.sql"
 echo
 echo "  - Certificate + key (once issued) live under:"
 echo "      /var/lib/clickhouse/acme/   (populated by the built-in ACME client)"
@@ -612,35 +691,38 @@ echo
 cat <<EOF
 ================================================================================
  FIREWALL: configure your Proxmox (datacenter / node / container) firewall.
- This script did NOT open any ports. The ClickHouse server is listening on:
+ This script did NOT open any ports. Services are listening on:
 
-   Port     Proto   Purpose                          Who should reach it
+   Port     Proto   Service / Purpose                Who should reach it
    ------   -----   ------------------------------   -----------------------------
-   80       tcp     ACME HTTP-01 challenge           PUBLIC (Internet)
-                                                     Required so Let's Encrypt
-                                                     can validate $DOMAIN.
-   443      tcp     HTTPS query interface            Your ClickHouse clients
-                                                     (apps, BI tools, curl, etc.)
-   9440     tcp     Native ClickHouse protocol/TLS   Your ClickHouse clients
-                                                     using clickhouse-client or
-                                                     a native driver over TLS.
+   80       tcp     Caddy (ACME HTTP-01 ONLY)        PUBLIC (Internet)
+                                                     Forwards only
+                                                     /.well-known/acme-challenge/*
+                                                     to ClickHouse :8080; drops
+                                                     all other requests.
+   443      tcp     ClickHouse HTTPS interface       Management / client networks
+                                                     ONLY (block public Internet).
+   9440     tcp     ClickHouse native TLS protocol   Management / client networks
+                                                     ONLY (block public Internet).
+   8080     tcp     ClickHouse plain HTTP (ACME)     LOCALHOST ONLY -- do NOT
+                                                     expose; Caddy proxies to it.
    9181     tcp     Embedded clickhouse-keeper       LOCALHOST ONLY -- do NOT
-                                                     expose; only this server
-                                                     uses it for ACME state.
+                                                     expose; used for ACME state.
    22       tcp     SSH (if you use it)              Your admin subnet / VPN.
 
- NOT listening (removed via <remove=\"1\"/> in 00-network.xml):
+ NOT listening (removed via <remove="1"/> in 00-network.xml):
    9000 (plaintext native), 9004 (MySQL), 9005 (Postgres), 9009 (interserver HTTP)
 
- Minimum rule set for a single-node install on the public IPv4/IPv6:
-   allow inbound 80/tcp, 443/tcp, 9440/tcp from the Internet
+ Minimum rule set for a single-node install:
+   allow inbound 80/tcp from the Internet (Caddy drops non-ACME traffic)
+   allow inbound 443/tcp, 9440/tcp from your management/client networks
    allow inbound 22/tcp from your admin network
-   deny  inbound 9181/tcp from anywhere except 127.0.0.1 / ::1
+   deny  inbound 8080/tcp and 9181/tcp from everywhere except 127.0.0.1 / ::1
 
  Note: port 80 is required year-round, not just during issuance -- the built-in
  ACME client renews certs ~30 days before expiry and needs HTTP-01 to succeed.
- ClickHouse also serves its plain HTTP query interface on port 80, so do NOT
- send queries to http://$DOMAIN/ -- use https://$DOMAIN/ or :9440 only.
+ Note: because Caddy runs with 'admin off', use 'systemctl restart caddy'
+ (not 'reload') after editing /etc/caddy/Caddyfile.
 ================================================================================
 
  ADMIN USER NETWORK ALLOWLIST
@@ -676,10 +758,10 @@ cat <<EOF
  After editing, ClickHouse auto-detects changes in users.d/ and picks them up
  within a few seconds -- no restart required. If you want to force an immediate
  reload:
-   sudo clickhouse-client --query 'SYSTEM RELOAD USERS'
+   clickhouse-client --host $DOMAIN --port 9440 --secure --user $ADMIN_USER --password --query 'SYSTEM RELOAD USERS'
 
  To verify who the server currently trusts:
-   clickhouse-client --query \"SELECT name, host_ip, host_names FROM system.users WHERE name = '$ADMIN_USER'\"
+   clickhouse-client --host $DOMAIN --port 9440 --secure --user $ADMIN_USER --password --query "SELECT name, host_ip, host_names FROM system.users WHERE name = '$ADMIN_USER'"
 
 ================================================================================
 EOF
