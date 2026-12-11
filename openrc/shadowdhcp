@@ -29,6 +29,17 @@ depend() {
 start_pre() {
     checkpath --directory --owner shadowdhcp:shadowdhcp --mode 0750 /var/log/shadowdhcp
     checkpath --file --owner shadowdhcp:shadowdhcp --mode 0640 /var/log/shadowdhcp/error.log
+    checkpath --directory --owner root:shadowdhcp --mode 0770 /etc/shadowdhcp
+    for f in /etc/shadowdhcp/config.json /etc/shadowdhcp/ids.json; do
+        if [ -f "$f" ]; then
+            chown root:shadowdhcp "$f"
+            chmod 0640 "$f"
+        fi
+    done
+    if [ -f /etc/shadowdhcp/reservations.json ]; then
+        chown shadowdhcp:shadowdhcp /etc/shadowdhcp/reservations.json
+        chmod 0660 /etc/shadowdhcp/reservations.json
+    fi
 }
 
 reload() {
